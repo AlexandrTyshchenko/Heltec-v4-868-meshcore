@@ -5,9 +5,7 @@
 #include <MicroNMEA.h>
 #include <RTClib.h>
 #include <string.h>
-#ifdef GPS_GUARD
-#include "GpsGuard.h"
-#endif
+#include "GpsGuard.h"   // epochFromFields(); the guard itself only with GPS_GUARD
 
 #ifndef GPS_PERIODIC_ACQUISITION_TIMEOUT_MS
     #define GPS_PERIODIC_ACQUISITION_TIMEOUT_MS 300000UL
@@ -161,12 +159,24 @@ class MicroNMEALocationProvider : public LocationProvider {
             (millis() - _last_time_sync) > TIME_SYNC_INTERVAL) {
             _time_sync_needed = true;
         }
-        if (_time_sync_needed && time_valid > 2 && _clock != nullptr && timeSyncAllowed()) {
+        if (_time_sync_needed && time_valid > 2 && _clock != nullptr && currentEpoch() != 0 && timeSyncAllowed()) {
             _clock->setCurrentTime(getTimestamp());
             _time_sync_needed = false;
             _last_time_sync = millis();
         }
         if (isValid()) time_valid++;
+    }
+
+    // the time sync has had its chance: done, not needed, or refused by GPS_GUARD.
+    // updateTime() tries it on the tick where time_valid goes from 3 to 4.
+    bool timeSyncSettled() const {
+        return _clock == nullptr || !_time_sync_needed || time_valid > 3;
+    }
+
+    // the receiver's current date and time, or 0 if a field is out of range
+    uint32_t currentEpoch() {
+        return GpsGuard::epochFromFields(nmea.getYear(), nmea.getMonth(), nmea.getDay(),
+                                         nmea.getHour(), nmea.getMinute(), nmea.getSecond());
     }
 
     bool timeSyncAllowed() {
@@ -293,14 +303,14 @@ public:
 
     // GPS time minus clock time, from a current fix with a settled time
     bool getClockOffset(long& offset) override {
-        if (_clock == nullptr || !isValid() || time_valid < 3) return false;
+        if (_clock == nullptr || !isValid() || time_valid < 3 || currentEpoch() == 0) return false;
         offset = (long)getTimestamp() - (long)_clock->getCurrentTime();
         return true;
     }
 
     // write the current GPS time to the clock now (caller has done its own checks)
     bool applyTimeNow() override {
-        if (_clock == nullptr || !isValid() || time_valid < 3) return false;
+        if (_clock == nullptr || !isValid() || time_valid < 3 || currentEpoch() == 0) return false;
         _clock->setCurrentTime(getTimestamp());
         _time_sync_needed = false;
         _last_time_sync = millis();
@@ -313,9 +323,8 @@ public:
 
     long getTimestamp() override {
         if (!nmea.isValid()) return _lastFix.timestamp;
-        DateTime dt(nmea.getYear(), nmea.getMonth(), nmea.getDay(),
-                    nmea.getHour(), nmea.getMinute(), nmea.getSecond());
-        return dt.unixtime();
+        uint32_t t = currentEpoch();
+        return t != 0 ? t : _lastFix.timestamp;
     }
 
     void drain() override { _driver->drain(); }
@@ -403,10 +412,13 @@ public:
                         const uint8_t mode = currentFixMode();
                         if (mode == 0 || mode == 3) _goodFixInWindow = true;
                         if (_acquiringPeriodically && _goodFixInWindow) {
-                            // stay on until a pending time sync is done (or the settle time is over)
-                            const bool synced = _clock == nullptr || !_time_sync_needed;
-                            if ((nmea.getNumSatellites() >= GPS_MIN_SATS_FOR_FIX && synced) ||
-                                (uint32_t)(millis() - _firstFixInWindow) >= GPS_FIX_SETTLE_MS) {
+                            // stay on until a pending time sync has been tried, even past the settle
+                            // time: after a hot start the fix can come before the time is steady, and
+                            // the window would close unsynced until the next period. The acquisition
+                            // timeout below still bounds it.
+                            if (timeSyncSettled() &&
+                                (nmea.getNumSatellites() >= GPS_MIN_SATS_FOR_FIX ||
+                                 (uint32_t)(millis() - _firstFixInWindow) >= GPS_FIX_SETTLE_MS)) {
                                 finishPeriodicAcquisition();
                             }
                         }
